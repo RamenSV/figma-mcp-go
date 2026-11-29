@@ -102,6 +102,15 @@ const serializeVariableValue = (value) => {
   return value;
 };
 
+// Figma refuses to change a text node's characters until every font used in it is loaded.
+const loadFontsOf = async (node) => {
+  if (node.hasMissingFont) throw new Error(`Node ${node.id} uses a font that is not available`);
+  const fonts = node.characters.length > 0
+    ? node.getRangeAllFontNames(0, node.characters.length)
+    : [node.fontName];
+  await Promise.all(fonts.map((font) => figma.loadFontAsync(font)));
+};
+
 const handleRequest = async (request) => {
   try {
     switch (request.type) {
@@ -354,6 +363,76 @@ const handleRequest = async (request) => {
         await new Promise((r) => setTimeout(r, 0));
         await findByTypes(root);
         return { type: request.type, requestId: request.requestId, data: { count: matchingNodes.length, matchingNodes, searchedTypes: types } };
+      }
+
+      case "set_text": {
+        const params = request.params || {};
+        const nodeId = params.nodeId || (request.nodeIds && request.nodeIds[0]);
+        if (!nodeId) throw new Error("nodeId is required for set_text");
+        if (typeof params.text !== "string") throw new Error("text is required for set_text");
+        const node = await figma.getNodeByIdAsync(nodeId);
+        if (!node) throw new Error(`Node not found: ${nodeId}`);
+        if (node.type !== "TEXT") throw new Error(`Node ${nodeId} is ${node.type}, not TEXT`);
+        await loadFontsOf(node);
+        node.characters = params.text;
+        return { type: request.type, requestId: request.requestId, data: { id: node.id, name: node.name, characters: node.characters } };
+      }
+
+      case "find_replace_text": {
+        const params = request.params || {};
+        if (typeof params.find !== "string" || params.find === "") throw new Error("find is required for find_replace_text");
+        const replace = typeof params.replace === "string" ? params.replace : "";
+        const rootId = params.nodeId || (request.nodeIds && request.nodeIds[0]);
+        const root = rootId ? await figma.getNodeByIdAsync(rootId) : figma.currentPage;
+        if (!root) throw new Error(`Node not found: ${rootId}`);
+        const pattern = params.useRegex
+          ? new RegExp(params.find, params.regexFlags || "g")
+          : new RegExp(params.find.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g");
+        const textNodes = root.type === "TEXT" ? [root] : root.findAllWithCriteria({ types: ["TEXT"] });
+        const changed = [];
+        for (const node of textNodes) {
+          pattern.lastIndex = 0;
+          if (!pattern.test(node.characters)) continue;
+          pattern.lastIndex = 0;
+          await loadFontsOf(node);
+          const before = node.characters;
+          node.characters = before.replace(pattern, replace);
+          changed.push({ id: node.id, name: node.name, before, after: node.characters });
+        }
+        return { type: request.type, requestId: request.requestId, data: { count: changed.length, changed } };
+      }
+
+      case "import_image": {
+        const params = request.params || {};
+        const source = params.imageData;
+        if (typeof source !== "string" || source === "") throw new Error("imageData is required for import_image");
+        // imageData is base64, or an http://localhost URL to fetch: an inline base64 screenshot
+        // is too large to pass through a tool call.
+        let bytes;
+        if (/^https?:\/\//.test(source)) {
+          const res = await fetch(source);
+          if (!res.ok) throw new Error(`Fetch ${source} failed: ${res.status}`);
+          bytes = new Uint8Array(await res.arrayBuffer());
+        } else {
+          bytes = figma.base64Decode(source.replace(/^data:[^,]*,/, ""));
+        }
+        const image = figma.createImage(bytes);
+        const fill = { type: "IMAGE", imageHash: image.hash, scaleMode: params.scaleMode || "FILL" };
+        const target = params.parentId ? await figma.getNodeByIdAsync(params.parentId) : figma.currentPage;
+        if (!target) throw new Error(`Node not found: ${params.parentId}`);
+        // A shape (not a container) as parentId means "put the image into this shape".
+        if (!("appendChild" in target) && "fills" in target) {
+          target.fills = [fill];
+          return { type: request.type, requestId: request.requestId, data: { id: target.id, name: target.name, filled: true } };
+        }
+        const rect = figma.createRectangle();
+        rect.name = params.name || "Image";
+        rect.resize(params.width || 200, params.height || 200);
+        rect.x = params.x || 0;
+        rect.y = params.y || 0;
+        rect.fills = [fill];
+        target.appendChild(rect);
+        return { type: request.type, requestId: request.requestId, data: { id: rect.id, name: rect.name } };
       }
 
       default:
